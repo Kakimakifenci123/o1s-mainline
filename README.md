@@ -17,7 +17,7 @@
 > **Experimental.** Only ever write the **recovery** partition (and, for the
 > native install, files inside Android's `/data`). Never write `sboot`, `pit`,
 > `modem`, `efs`, `sec_efs` or `cpefs`. Flash with
-> [Brokkr](https://github.com/Gabriel2392/brokkr-flash), **AP slot only**.
+> [Brokkr](https://github.com/Gabriel2392/brokkr-flash) or Odin, **AP slot only**.
 
 ## About
 
