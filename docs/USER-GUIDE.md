@@ -64,10 +64,7 @@ WSL2 with usbipd-win, is in [`WSL.md`](WSL.md).
 
 ## Native install (Linux on the phone, no PC)
 
-1. Build the ROM with `EXYNOS2100_METADATA_ENCRYPTION := false`
-   (`universal2100-common`). Switching between encrypted and unencrypted
-   builds needs **one** data wipe. Android keeps per-file encryption.
-2. Flash the ROM, format data once.
+1. Flash the ROM, format data once.
 3. Make the phone copy on the PC: `tools/merge-native-image.sh`. It takes the
    tethered phone's current state (root image + tether overlay), checks it and
    shrinks it to its data + 2 GB, so you don't copy empty space over USB. The
@@ -89,7 +86,7 @@ WSL2 with usbipd-win, is in [`WSL.md`](WSL.md).
 6. **Restore original recovery** in the app puts the normal recovery back.
    **Remove Linux** deletes the image.
 
-The helper works without root on Miku-Picked UI builds that include it;
+The helper works without root on builds that include it;
 on other ROMs it needs root (su). It refuses to run on any phone other than
 the S21 (o1s).
 
