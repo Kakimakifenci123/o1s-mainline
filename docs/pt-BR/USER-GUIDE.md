@@ -64,12 +64,8 @@ antigo, dentro do WSL2 com o usbipd-win, está em [`WSL.md`](WSL.md).
 
 ## Instalação nativa (Linux no aparelho, sem PC)
 
-1. Compile a ROM com `EXYNOS2100_METADATA_ENCRYPTION := false`
-   (`universal2100-common`). Trocar entre builds com e sem criptografia exige
-   **uma** formatação dos dados. O Android continua com a criptografia por
-   arquivo.
-2. Grave a ROM e formate os dados uma vez.
-3. Gere a cópia para o aparelho no PC: `tools/merge-native-image.sh`. Ele
+1. Grave a ROM e formate os dados uma vez.
+2. Gere a cópia para o aparelho no PC: `tools/merge-native-image.sh`. Ele
    pega o estado atual do aparelho tethered (imagem raiz + overlay do tether),
    confere e encolhe para os dados + 2 GB, assim você não copia espaço vazio
    pelo USB. O resultado é `artifacts/native/rootfs.img` +
@@ -77,22 +73,22 @@ antigo, dentro do WSL2 com o usbipd-win, está em [`WSL.md`](WSL.md).
    escolhe nativo. Para outra imagem:
    `IMG=artifacts/full/rootfs-o1s.img tools/merge-native-image.sh`
    (Windows: `o1s.ps1 merge-native artifacts/full/rootfs-o1s.img`).
-4. Copie os dois arquivos para o aparelho, com o Android ligado e a depuração
+3. Copie os dois arquivos para o aparelho, com o Android ligado e a depuração
    USB ativada:
    `adb push artifacts/native/rootfs.img artifacts/native/recovery-o1s-native.img /sdcard/Download/`.
    Durante a instalação o aparelho precisa de cerca do dobro do tamanho da
    imagem + 1 GB livres: o app copia o `rootfs.img` para a pasta dele. Depois
    apague as cópias em Download.
-5. No app **S21 Linux Helper**:
+4. No app **S21 Linux Helper**:
    - **Install Linux**: escolha o `rootfs.img`, quanto armazenamento o Linux
      recebe e um PIN.
    - **Flash Linux kernel**: escolha o `recovery-o1s-native.img`. O app faz
      backup do seu recovery original primeiro e confere cada gravação.
    - **Quickboot to Linux**.
-6. **Restore original recovery** no app coloca o recovery normal de volta.
+5. **Restore original recovery** no app coloca o recovery normal de volta.
    **Remove Linux** apaga a imagem.
 
-O helper funciona sem root nas builds da Miku-Picked UI que o incluem; em
+O helper funciona sem root nas builds da que o incluem; em
 outras ROMs ele precisa de root (su). Ele se recusa a rodar em qualquer
 aparelho que não seja o S21 (o1s).
 
