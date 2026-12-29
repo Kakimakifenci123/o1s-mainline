@@ -17,7 +17,7 @@
 > **Experimental.** Grave somente a partição **recovery** (e, na instalação
 > nativa, arquivos dentro do `/data` do Android). Nunca escreva em `sboot`,
 > `pit`, `modem`, `efs`, `sec_efs` ou `cpefs`. Grave com o
-> [Brokkr](https://github.com/Gabriel2392/brokkr-flash) u Odin, **somente no slot AP**.
+> [Brokkr](https://github.com/Gabriel2392/brokkr-flash) ou Odin, **somente no slot AP**.
 
 A documentação em português fica em [`docs/pt-BR/`](docs/pt-BR/INDEX.md).
 
