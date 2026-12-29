@@ -1,0 +1,512 @@
+# Runs under busybox sh from init (pid 1 forks it).
+# Boot order on o1s (SM-G991B, userdata = /dev/sda34):
+#   0. o1s.root=nbd (recovery-slot image): root is a network block device on
+#      the PC (10.21.0.1:10809, export "o1s") over the USB Ethernet gadget;
+#      userdata is never touched in this mode
+#   1. Native Linux root directly on /dev/sda34 (ext4) if it contains /sbin/init
+#   2. Loop image /android/linux/rootfs.img on f2fs /dev/sda34 (dual-boot mode)
+#   3. Fallback: receive an Arch Linux ARM tarball on TCP 2324 into tmpfs over USB
+#   D. o1s.root=data (native dual boot, set up by the Android helper app):
+#      root is /data/o1s-linux/rootfs.img on Android's userdata, found by its
+#      partition name. Only works on builds without metadata encryption; on an
+#      encrypted userdata the f2fs mount simply fails. Steps 0-2 are skipped.
+# Log: /rootfs.log (monitor: c /rootfs.log)
+exec >>/rootfs.log 2>&1
+B=/bin/busybox
+$B --install -s /bin
+export PATH=/bin:/sbin
+date -s @@EPOCH@ >/dev/null 2>&1
+echo "o1s rootfs.sh start $(date 2>/dev/null)"
+mkdir -p /dev /android /newroot /tmp
+[ -e /dev/loop-control ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+ROOTBOOT=0
+TETHERED=0
+DATAROOT=0
+grep -qw 'o1s.root=nbd' /proc/cmdline && TETHERED=1
+grep -qw 'o1s.root=data' /proc/cmdline && DATAROOT=1
+
+# Block device of a partition by its GPT name (PARTNAME in sysfs uevent).
+part_by_name() {
+  for u in /sys/class/block/*/uevent; do
+    grep -qx "PARTNAME=$1" "$u" 2>/dev/null || continue
+    d=$(sed -n 's/^DEVNAME=//p' "$u"); [ -b "/dev/$d" ] && { echo "/dev/$d"; return 0; }
+  done
+  return 1
+}
+
+# D. Native dual boot: loop image on Android's userdata (never mounted as ext4).
+if [ $DATAROOT = 1 ]; then
+  UD=; i=0
+  while [ -z "$UD" ] && [ $i -lt 30 ]; do UD=$(part_by_name userdata); [ -n "$UD" ] || sleep 1; i=$((i+1)); done
+  if [ -z "$UD" ]; then
+    echo "[o1s] data root: no userdata partition found"
+  elif ! mount -t f2fs -o rw,noatime "$UD" /android; then
+    echo "[o1s] data root: cannot mount $UD as f2fs (metadata-encrypted build?)"
+  elif [ ! -f /android/o1s-linux/rootfs.img ]; then
+    echo "[o1s] data root: /data/o1s-linux/rootfs.img missing (install it with the helper app)"
+    umount /android
+  elif [ -L /android/o1s-linux/rootfs.img ]; then
+    # Only a plain file: a symlink could point at a real partition.
+    echo "[o1s] data root: rootfs.img is a symlink, refusing it"
+    umount /android
+  elif mount -t ext4 -o loop,rw,noatime /android/o1s-linux/rootfs.img /newroot && [ -e /newroot/sbin/init ]; then
+    mkdir -p /newroot/mnt/android-data
+    if mount --move /android /newroot/mnt/android-data; then
+      echo "[o1s] root on $UD:/o1s-linux/rootfs.img (native)"
+      ROOTBOOT=1
+    else
+      umount /newroot; umount /android
+    fi
+  else
+    echo "[o1s] data root: rootfs.img has no usable root"
+    umount /newroot 2>/dev/null; umount /android
+  fi
+fi
+
+# 0. Tethered root from the PC over USB. Steps 1-2 are skipped entirely, so
+#    Android's (encrypted) userdata is never mounted or probed.
+if [ $TETHERED = 1 ]; then
+  echo "[o1s] tethered root: waiting for usb0 and the PC's NBD server 10.21.0.1:10809"
+  while ! ip link show usb0 >/dev/null 2>&1; do sleep 1; done
+  i=0
+  until nbd-client -N o1s 10.21.0.1 10809 /dev/nbd0; do
+    i=$((i+1)); [ $((i % 15)) = 1 ] && echo "[o1s] no NBD server yet (run tools/tether-root.sh on the PC)"
+    sleep 2
+  done
+  if mount -t ext4 -o rw,noatime /dev/nbd0 /newroot && [ -e /newroot/sbin/init ]; then
+    echo "[o1s] root on /dev/nbd0 (tethered)"
+    ROOTBOOT=1
+  else
+    echo "[o1s] /dev/nbd0 has no usable root; falling back to the USB tarball push"
+    umount /newroot 2>/dev/null
+  fi
+fi
+
+if [ $TETHERED = 0 ] && [ $DATAROOT = 0 ]; then
+i=0; while [ ! -b /dev/sda34 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+
+# 1. Native dedicated Linux root on /dev/sda34 (ext4)
+if [ -b /dev/sda34 ] && mount -t ext4 -o rw,noatime /dev/sda34 /newroot 2>/dev/null; then
+  if [ -e /newroot/sbin/init ] && [ ! -e /newroot/FORCE_PUSH ]; then
+    echo "[o1s] native ext4 root on /dev/sda34"
+    ROOTBOOT=1
+  else
+    umount /newroot 2>/dev/null
+  fi
+fi
+
+# 2. Fallback: dual-boot loop image on f2fs /dev/sda34
+if [ $ROOTBOOT = 0 ] && [ -b /dev/sda34 ] && mount -t f2fs -o rw,noatime /dev/sda34 /android 2>/dev/null; then
+  if [ -f /android/linux/rootfs.img ] && [ ! -e /android/linux/FORCE_PUSH ]; then
+    if mount -t ext4 -o loop,rw /android/linux/rootfs.img /newroot; then
+      if [ -e /newroot/sbin/init ]; then
+        mkdir -p /newroot/mnt/android-data
+        mount --move /android /newroot/mnt/android-data && ROOTBOOT=1
+      fi
+      [ $ROOTBOOT = 1 ] || umount /newroot
+    fi
+  fi
+  [ $ROOTBOOT = 1 ] || umount /android
+fi
+fi   # TETHERED = 0 && DATAROOT = 0
+
+if [ $ROOTBOOT = 1 ]; then
+  echo "[o1s] root mounted, creating /go"
+  # Headless installs (issue #8) keep the internal panel dark from the
+  # initramfs on; the o1s-headless-display service starts GNOME only when an
+  # external DP monitor is attached. Phosh installs (tools/build-rootfs.sh)
+  # keep the panel on.
+  if [ -e /newroot/etc/o1s-headless ] || [ -e /newroot/etc/o1s-headless-display.conf ]; then
+    for b in /sys/class/backlight/*/brightness; do [ -w "$b" ] && echo 0 > "$b" 2>/dev/null; done
+    [ -w /sys/class/vtconsole/vtcon1/bind ] && echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+  fi
+  touch /go
+  exit 0
+fi
+
+# 3. Safe first-boot / recovery: tmpfs rootfs streamed over USB (10.21.0.2:2324)
+echo "[o1s] no persistent root found, falling back to USB tarball push"
+mount -t tmpfs -o size=3g,mode=755 tmpfs /newroot || { echo "tmpfs mount failed"; exit 1; }
+echo "waiting for tarball on tcp/2324 (host: cat ArchLinuxARM-aarch64-latest.tar.gz > /dev/tcp/10.21.0.2/2324)"
+while ! ip link show usb0 >/dev/null 2>&1; do sleep 1; done
+nc -l -p 2324 </dev/null | tar -xzf - -C /newroot
+echo "extract done, free space:"; df -k /newroot
+[ -e /newroot/usr/lib/os-release ] && [ -e /newroot/usr/lib/systemd/systemd ] || { echo "rootfs incomplete - NOT switching"; exit 1; }
+
+R=/newroot
+rm -f $R/etc/systemd/network/20-wired.network
+mkdir -p $R/etc/systemd/network
+cat > $R/etc/systemd/network/10-usb.network <<NET
+[Match]
+Name=usb0
+
+[Network]
+Address=10.21.0.2/24
+DNS=1.1.1.1
+# The root filesystem can be an NBD device behind usb0 (tethered boot):
+# never drop the address while networkd (re)starts or stops.
+KeepConfiguration=yes
+
+# Internet through the PC only as a fallback: Wi-Fi (metric 600) wins
+# whenever it is up, so a native boot on USB still uses Wi-Fi.
+[Route]
+Gateway=10.21.0.1
+Metric=2000
+NET
+: > $R/etc/fstab
+mkdir -p $R/etc/systemd/system/getty.target.wants $R/etc/systemd/system/multi-user.target.wants
+ln -sf /usr/lib/systemd/system/serial-getty@.service $R/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service
+ln -sf /usr/lib/systemd/system/sshd.service $R/etc/systemd/system/multi-user.target.wants/sshd.service
+ln -sf /usr/lib/systemd/system/systemd-networkd.service $R/etc/systemd/system/multi-user.target.wants/systemd-networkd.service
+mkdir -p $R/etc/ssh/sshd_config.d
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > $R/etc/ssh/sshd_config.d/10-usb.conf
+echo o1s > $R/etc/hostname
+grep -q "^DisableSandbox" $R/etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' $R/etc/pacman.conf
+rm -f $R/etc/resolv.conf; echo "nameserver 1.1.1.1" > $R/etc/resolv.conf
+
+# Raise MAX77705 charger input/charge-current limits on attach
+mkdir -p $R/etc/udev/rules.d
+cat > $R/etc/udev/rules.d/99-o1s-fastcharge.rules <<'FC'
+SUBSYSTEM=="power_supply", KERNEL=="max77705-charger", ATTR{status}=="Charging", RUN+="/bin/sh -c \"echo 2000000 > /sys/class/power_supply/max77705-charger/input_current_limit; echo 2000000 > /sys/class/power_supply/max77705-charger/constant_charge_current\""
+FC
+# Headless by default (issue #8): no GDM at boot and a dark internal panel;
+# the o1s-headless-display service starts GNOME on an external DP monitor
+# when one is attached. The watcher script is duplicated in
+# tools/install-headless.sh - keep both in sync.
+mkdir -p $R/usr/local/lib $R/etc/systemd/system/multi-user.target.wants $R/etc/xdg
+cat > $R/etc/systemd/system/gpu-profile.service <<'GP'
+[Unit]
+Description=Enable Panfrost fdinfo engine stats for GPU monitoring
+After=systemd-udev-settle.service o1s-gpu-devfreq.service
+Wants=o1s-gpu-devfreq.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "for i in $(seq 1 30); do for f in /sys/class/drm/card*/device/profiling; do [ -e $f ] && echo 1 > $f && exit 0; done; sleep 1; done; true"
+
+[Install]
+WantedBy=multi-user.target
+GP
+ln -sf ../gpu-profile.service $R/etc/systemd/system/multi-user.target.wants/gpu-profile.service
+cat > $R/etc/systemd/system/o1s-gpu-devfreq.service <<'GD'
+[Unit]
+Description=Pin Mali-G78 devfreq to the conservative 585 MHz userspace OPP (issue #5)
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'insmod /usr/local/lib/clk-t2s-acpm-gpu.ko 2>/dev/null || true; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do [ -e /sys/class/devfreq/18500000.gpu/governor ] && break; sleep 1; done; echo userspace > /sys/class/devfreq/18500000.gpu/governor 2>/dev/null; echo 585000000 > /sys/class/devfreq/18500000.gpu/userspace/set_freq 2>/dev/null; true'
+
+[Install]
+WantedBy=multi-user.target
+GD
+ln -sf ../o1s-gpu-devfreq.service $R/etc/systemd/system/multi-user.target.wants/o1s-gpu-devfreq.service
+cat > $R/etc/systemd/system/zram-setup.service <<'ZR'
+[Unit]
+Description=ZRAM swap (2GiB, lz4)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo lz4 > /sys/block/zram0/comp_algorithm; echo 2G > /sys/block/zram0/disksize; mkswap /dev/zram0; swapon -p 100 /dev/zram0'
+
+[Install]
+WantedBy=multi-user.target
+ZR
+ln -sf ../zram-setup.service $R/etc/systemd/system/multi-user.target.wants/zram-setup.service
+cat > $R/etc/systemd/system/t2s-cpufreq.service <<'CF'
+[Unit]
+Description=T2S ACPM cpufreq v4 (live DVFS, validated on the S21; tools/test-dvfs.sh disable for display-only)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'insmod /usr/local/lib/t2s_acpm_cpufreq.ko live_dvfs=1 2>/dev/null || true; echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null; echo schedutil > /sys/devices/system/cpu/cpufreq/policy4/scaling_governor 2>/dev/null; echo schedutil > /sys/devices/system/cpu/cpufreq/policy7/scaling_governor 2>/dev/null; echo 1560000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; echo 2288000 > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null; echo 2608000 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null; cd /sys/devices/system/cpu/cpufreq; echo 1066000 > policy0/scaling_min_freq; echo 1040000 > policy4/scaling_min_freq; echo 1040000 > policy7/scaling_min_freq; echo 50000 > policy0/schedutil/rate_limit_us; echo 50000 > policy4/schedutil/rate_limit_us; echo 50000 > policy7/schedutil/rate_limit_us; true'
+
+[Install]
+WantedBy=multi-user.target
+CF
+ln -sf ../t2s-cpufreq.service $R/etc/systemd/system/multi-user.target.wants/t2s-cpufreq.service
+# Speaker bring-up lives in a script: systemd would expand $VAR inside
+# ExecStart= itself (unset -> empty), breaking an inline shell one-liner.
+cat > $R/usr/local/bin/t2s-audio-start <<'AS'
+#!/bin/sh
+# AP-direct ABOX speakers (RDMA8 -> SIFS1 -> UAIF2, both CS35L41 amps).
+U=$(sed -n "s/^O1S_USER=//p" /etc/o1s-headless-display.conf 2>/dev/null | head -n1)
+[ -n "$U" ] || U=$(awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\/home\// {print $1; exit}' /etc/passwd)
+U=${U:-alarm}; DU=$(id -u "$U" 2>/dev/null || echo 1000)
+insmod /usr/local/lib/exynos2100_abox_rproc.ko 2>/dev/null || true
+insmod /usr/local/lib/snd-soc-exynos2100-abox2.ko direct_rdma=1 2>/dev/null || true
+insmod /usr/local/lib/exynos2100-vts-slif.ko 2>/dev/null || true
+insmod /usr/local/lib/t2s-audio-machine.ko 2>/dev/null || true
+for i in $(seq 1 30); do grep -q S21 /proc/asound/cards 2>/dev/null && break; sleep 1; done
+# OneUI speaker levels (amp protection firmware is not loaded: keep these).
+amixer -D hw:0 cset name="AMP_BOT Digital PCM Volume" 790 >/dev/null 2>&1 || true
+amixer -D hw:0 cset name="AMP_BOT Analog PCM Volume" 14 >/dev/null 2>&1 || true
+for i in $(seq 1 30); do
+  if runuser -u "$U" -- env XDG_RUNTIME_DIR=/run/user/$DU wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5 2>/dev/null; then
+    runuser -u "$U" -- env XDG_RUNTIME_DIR=/run/user/$DU wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null
+    break
+  fi
+  sleep 2
+done
+exit 0
+AS
+chmod 755 $R/usr/local/bin/t2s-audio-start
+cat > $R/etc/systemd/system/t2s-audio.service <<'AU'
+[Unit]
+Description=T2S ABOX speaker audio (AP-direct RDMA8, OneUI levels)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/t2s-audio-start
+
+[Install]
+WantedBy=multi-user.target
+AU
+ln -sf ../t2s-audio.service $R/etc/systemd/system/multi-user.target.wants/t2s-audio.service
+cat > $R/etc/systemd/system/t2s-nfc.service <<'NF'
+[Unit]
+Description=T2S NFC tag poll daemon (PN547 DEV_UP + discovery logging)
+After=local-fs.target
+ConditionPathExists=/usr/local/bin/t2s-nfc-poll.py
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/t2s-nfc-poll.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+NF
+ln -sf ../t2s-nfc.service $R/etc/systemd/system/multi-user.target.wants/t2s-nfc.service
+cat > $R/etc/systemd/system/o1s-wireless-rebind.service <<'WR'
+[Unit]
+Description=Rebind BCM4375 Wi-Fi/BT after rootfs mount (first probe ran pre-rootfs)
+After=local-fs.target
+ConditionPathExists=/sys/bus/pci/devices/0000:01:00.0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'DEV=/sys/bus/pci/devices/0000:01:00.0; for i in $(seq 1 30); do [ -e "$DEV/driver" ] && break; sleep 1; done; if [ -e "$DEV/driver" ]; then DRV=$(basename "$(readlink "$DEV/driver")"); echo 0000:01:00.0 > "$DEV/driver/unbind" 2>/dev/null || true; sleep 1; echo 0000:01:00.0 > "/sys/bus/pci/drivers/$DRV/bind" 2>/dev/null || true; fi; for d in /sys/bus/platform/drivers/hci_uart/* /sys/bus/serial/drivers/hci_uart/*; do [ -e "$d/driver/unbind" ] || continue; n=$(basename "$d"); echo "$n" > "$d/driver/unbind" 2>/dev/null || true; sleep 1; echo "$n" > "$d/driver/bind" 2>/dev/null || true; done; true'
+
+[Install]
+WantedBy=multi-user.target
+WR
+ln -sf ../o1s-wireless-rebind.service $R/etc/systemd/system/multi-user.target.wants/o1s-wireless-rebind.service
+mkdir -p $R/etc/NetworkManager/conf.d
+cat > $R/etc/NetworkManager/conf.d/10-unmanage-usb0.conf <<'NM'
+[keyfile]
+unmanaged-devices=interface-name:usb0
+NM
+mkdir -p $R/etc/systemd/logind.conf.d
+cat > $R/etc/systemd/logind.conf.d/10-o1s-powerkey.conf <<'LK'
+[Login]
+HandlePowerKey=suspend
+LK
+cat > $R/usr/local/lib/o1s-headless-display <<'WD'
+#!/bin/sh
+# o1s-headless-display: keep the phone headless (SSH only, panel dark) and
+# start GNOME on an external USB-C DP monitor when one with EDID attaches.
+set -u
+CONFIG=/etc/o1s-headless-display.conf
+[ -f "$CONFIG" ] && . "$CONFIG"
+O1S_USER=${O1S_USER:-}
+O1S_POLL_SECONDS=${O1S_POLL_SECONDS:-2}
+GDM_CONF=/etc/gdm/custom.conf
+
+blank_internal_panel() {
+  for b in /sys/class/backlight/*; do
+    [ -w "$b/brightness" ] && echo 0 > "$b/brightness" 2>/dev/null
+  done
+  for v in /sys/class/vtconsole/vtcon*; do
+    [ "$v" = /sys/class/vtconsole/vtcon0 ] && continue
+    [ -w "$v/bind" ] && echo 0 > "$v/bind" 2>/dev/null
+  done
+}
+
+conn_name() { n=${1##*/}; echo "${n#*-}"; }
+
+find_dp() {
+  # The DP connector reports "connected" even without a sink; a real monitor
+  # is only certain when the driver has read a non-empty EDID.
+  for c in /sys/class/drm/card*-DP-*; do
+    [ -e "$c/edid" ] || continue
+    sz=$(stat -c %s "$c/edid" 2>/dev/null || echo 0)
+    if [ "$sz" -gt 0 ]; then
+      DP_PATH=$c
+      DP_NAME=$(conn_name "$c")
+      return 0
+    fi
+  done
+  return 1
+}
+
+internal_connectors() {
+  for c in /sys/class/drm/card*-DSI-* /sys/class/drm/card*-eDP-* /sys/class/drm/card*-LVDS-*; do
+    [ -e "$c/status" ] && conn_name "$c"
+  done
+}
+
+set_autologin() {
+  [ -n "$O1S_USER" ] || return 0
+  touch "$GDM_CONF"
+  sed -i '/^AutomaticLoginEnable=/d; /^AutomaticLogin=/d' "$GDM_CONF"
+  if grep -q '^\[daemon\]' "$GDM_CONF"; then
+    sed -i "/^\[daemon\]/a AutomaticLoginEnable=true\nAutomaticLogin=$O1S_USER" "$GDM_CONF"
+  else
+    { echo '[daemon]'; echo 'AutomaticLoginEnable=true'
+      echo "AutomaticLogin=$O1S_USER"; cat "$GDM_CONF"; } > "$GDM_CONF.tmp" \
+      && mv "$GDM_CONF.tmp" "$GDM_CONF"
+  fi
+}
+
+clear_autologin() {
+  [ -f "$GDM_CONF" ] && sed -i '/^AutomaticLoginEnable=/d; /^AutomaticLogin=/d' "$GDM_CONF"
+  return 0
+}
+
+generate_monitors_xml() {
+  python3 - "$DP_PATH/edid" "$DP_NAME" "$(internal_connectors)" <<'PYEOF'
+import os, struct, sys
+from xml.sax.saxutils import escape
+
+edid_path, dp_name, internal = sys.argv[1], sys.argv[2], sys.argv[3].split()
+out_path = os.environ.get("O1S_MONITORS_OUT", "/etc/xdg/monitors.xml")
+data = open(edid_path, "rb").read()
+if len(data) < 128:
+    sys.exit("EDID too short")
+
+mid = struct.unpack(">H", data[8:10])[0]
+vendor = "".join(chr(((mid >> s) & 31) + 64) for s in (10, 5, 0))
+prod_code = struct.unpack("<H", data[10:12])[0]
+serial_num = struct.unpack(">I", data[12:16])[0]
+product = "0x%04x" % prod_code
+serial = "0x%08x" % serial_num
+mode = None
+for off in (54, 72, 90, 108):
+    d = data[off:off + 18]
+    if len(d) < 18:
+        continue
+    if d[0] == 0 and d[1] == 0 and d[3] == 0:
+        tag = d[4]
+        text = d[5:18].split(b"\x00")[0].decode("ascii", "ignore").strip()
+        if tag == 0xFC and text:
+            product = text
+        elif tag == 0xFF and text:
+            serial = text
+        continue
+    if mode is None:
+        pclk = struct.unpack("<H", d[0:2])[0] * 10000
+        if pclk:
+            hact = d[2] | ((d[4] & 0xF0) << 4)
+            hblank = d[3] | ((d[4] & 0x0F) << 4)
+            vact = d[5] | ((d[7] & 0xF0) << 4)
+            vblank = d[6] | ((d[7] & 0x0F) << 4)
+            rate = pclk / float((hact + hblank) * (vact + vblank))
+            mode = (hact, vact, rate)
+
+spec = ("<monitorspec><connector>%s</connector><vendor>%s</vendor>"
+        "<product>%s</product><serial>%s</serial></monitorspec>"
+        % (escape(dp_name), escape(vendor), escape(product), escape(serial)))
+mode_xml = ""
+if mode:
+    mode_xml = ("<mode><width>%d</width><height>%d</height><rate>%r</rate></mode>"
+                % mode)
+disabled = "".join(
+    "<disabled><monitorspec><connector>%s</connector><vendor>unknown</vendor>"
+    "<product>unknown</product><serial>unknown</serial></monitorspec></disabled>"
+    % escape(name) for name in internal)
+xml = ('<monitors version="2">\n  <configuration>\n'
+       '    <layoutmode>logical</layoutmode>\n'
+       '    <logicalmonitor>\n      <x>0</x>\n      <y>0</y>\n'
+       '      <scale>1</scale>\n      <primary>yes</primary>\n'
+       "      <monitor>%s%s</monitor>\n    </logicalmonitor>\n    %s\n"
+       "  </configuration>\n</monitors>\n" % (spec, mode_xml, disabled))
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+open(out_path, "w").write(xml)
+PYEOF
+}
+
+prepare_display_config() {
+  mkdir -p /etc/xdg
+  user_home=""
+  [ -n "$O1S_USER" ] && user_home=$(getent passwd "$O1S_USER" 2>/dev/null | cut -d: -f6)
+  if [ -n "$user_home" ] && [ -f "$user_home/.config/monitors.xml" ] \
+     && grep -q "<connector>$DP_NAME</connector>" "$user_home/.config/monitors.xml"; then
+    cp "$user_home/.config/monitors.xml" /etc/xdg/monitors.xml && return 0
+  fi
+  generate_monitors_xml 2>/dev/null || true
+}
+
+blank_internal_panel
+connected=0
+retry=0
+while true; do
+  if find_dp; then
+    if systemctl is-active --quiet gdm; then
+      connected=1
+      retry=0
+    else
+      retry=$((retry + 1))
+      if [ "$connected" = 0 ] || [ "$retry" -ge 15 ]; then
+        prepare_display_config
+        set_autologin
+        blank_internal_panel
+        systemctl start gdm || true
+        connected=1
+        retry=0
+        ( sleep 2; blank_internal_panel; sleep 3; blank_internal_panel
+          sleep 5; blank_internal_panel; sleep 10; blank_internal_panel ) &
+      fi
+    fi
+  else
+    connected=0
+    retry=0
+    if systemctl is-active --quiet gdm; then
+      systemctl stop gdm || true
+      clear_autologin
+    fi
+    blank_internal_panel
+  fi
+  sleep "$O1S_POLL_SECONDS"
+done
+WD
+chmod 755 $R/usr/local/lib/o1s-headless-display
+cat > $R/etc/o1s-headless-display.conf <<'CF'
+# o1s-headless-display configuration (managed by tools/install-headless.sh)
+O1S_USER=alarm
+O1S_POLL_SECONDS=2
+CF
+cat > $R/etc/systemd/system/o1s-headless-display.service <<'UNIT'
+[Unit]
+Description=Start GNOME only when an external DP monitor is connected
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/o1s-headless-display
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+ln -sf ../o1s-headless-display.service $R/etc/systemd/system/multi-user.target.wants/o1s-headless-display.service
+mkdir -p $R/etc/sysctl.d
+printf 'vm.swappiness=100\nvm.page-cluster=0\n' > $R/etc/sysctl.d/99-o1s-perf.conf
+ln -sf /usr/lib/systemd/system/multi-user.target $R/etc/systemd/system/default.target
+for b in /sys/class/backlight/*/brightness; do [ -w "$b" ] && echo 0 > "$b" 2>/dev/null; done
+[ -w /sys/class/vtconsole/vtcon1/bind ] && echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+touch /go
+echo "ready: /go created"

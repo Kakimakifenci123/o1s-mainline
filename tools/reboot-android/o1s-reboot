@@ -1,0 +1,31 @@
+#!/bin/sh
+# o1s-reboot android|linux|download
+# Reboots the phone into Android, back into Linux (the recovery slot), or
+# Samsung download mode (for Brokkr). Needs the kernel's reboot-mode support
+# (DTB node /system-controller@15860000/reboot-mode); without it every reboot
+# lands in Linux again, so refuse instead of pretending.
+set -eu
+case "${1:-}" in
+  android|download) target=$1 ;;
+  linux) target=recovery ;;
+  *) echo "usage: o1s-reboot android|linux|download" >&2; exit 2 ;;
+esac
+if [ ! -d /sys/firmware/devicetree/base/system-controller@15860000/reboot-mode ]; then
+  msg="This kernel cannot choose where to reboot. Flash the newer Linux kernel, or power off and turn the phone on normally to start Android."
+  command -v notify-send >/dev/null && notify-send -a "Reboot" "Reboot not possible" "$msg"
+  echo "$msg" >&2
+  exit 1
+fi
+# "systemctl reboot ARG" is gone in systemd 263, and --reboot-argument
+# writes /run/systemd/reboot-param directly, which needs root. logind's
+# SetRebootParameter is allowed for the active local session by polkit, then
+# the plain reboot picks the parameter up.
+L="org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager"
+fail() {
+  command -v notify-send >/dev/null && notify-send -a "Reboot" "Reboot failed" "$1"
+  echo "$1" >&2
+  exit 1
+}
+busctl call $L SetRebootParameter s "$target" || fail "Could not set the reboot target ($target)."
+sync
+systemctl reboot || { busctl call $L SetRebootParameter s ""; fail "The reboot was refused."; }
